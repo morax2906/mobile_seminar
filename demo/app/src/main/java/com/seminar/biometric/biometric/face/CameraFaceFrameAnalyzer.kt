@@ -2,6 +2,9 @@ package com.seminar.biometric.biometric.face
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.Image
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
@@ -9,8 +12,13 @@ import androidx.camera.core.ImageProxy
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import java.io.Closeable
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class NormalizedFaceBox(
@@ -29,23 +37,62 @@ data class FaceFrameAnalysis(
 /**
  * Bộ phân tích CameraX sử dụng ML Kit Face Detection + MobileFaceNetEmbedder.
  */
-class CameraFaceFrameAnalyzer(
-    private val embedder: MobileFaceNetEmbedder,
+class CameraFaceFrameAnalyzer internal constructor(
+    private val embedder: FaceEmbedder,
+    private val detector: FaceDetector,
+    private val inputImageFactory: (Image, Int) -> InputImage,
+    private val bitmapExtractor: (ImageProxy, Int) -> Bitmap,
+    private val inferenceExecutor: Executor = Executor { it.run() },
+    private val ownsInferenceExecutor: Boolean = false,
+    private val callbackExecutor: Executor = Executor { it.run() },
     private val onFrameAnalyzed: (FaceFrameAnalysis) -> Unit
 ) : ImageAnalysis.Analyzer, Closeable {
 
-    private val isProcessing = AtomicBoolean(false)
-
-    private val detector = FaceDetection.getClient(
-        FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .setMinFaceSize(0.18f)
-            .build()
+    constructor(
+        embedder: FaceEmbedder,
+        callbackExecutor: Executor = MainThreadExecutor,
+        onFrameAnalyzed: (FaceFrameAnalysis) -> Unit
+    ) : this(
+        embedder = embedder,
+        detector = FaceDetection.getClient(
+            FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+                .setMinFaceSize(0.18f)
+                .build()
+        ),
+        inputImageFactory = { mediaImage, rotation -> InputImage.fromMediaImage(mediaImage, rotation) },
+        bitmapExtractor = { proxy, rotation -> rotateBitmap(proxy.toBitmap(), rotation) },
+        inferenceExecutor = Executors.newSingleThreadExecutor(),
+        ownsInferenceExecutor = true,
+        callbackExecutor = callbackExecutor,
+        onFrameAnalyzed = onFrameAnalyzed
     )
+
+    private val isProcessing = AtomicBoolean(false)
+    private val isClosed = AtomicBoolean(false)
+    private val detectorLock = Any()
+
+    // Ensure late ML Kit task completions still close ImageProxy if inferenceExecutor has shut down.
+    private val taskListenerExecutor = Executor { command ->
+        if (isClosed.get()) {
+            command.run()
+        } else {
+            try {
+                inferenceExecutor.execute(command)
+            } catch (_: RejectedExecutionException) {
+                command.run()
+            }
+        }
+    }
 
     @OptIn(ExperimentalGetImage::class)
     override fun analyze(imageProxy: ImageProxy) {
+        if (isClosed.get()) {
+            imageProxy.close()
+            return
+        }
+
         val mediaImage = imageProxy.image
         if (mediaImage == null || !isProcessing.compareAndSet(false, true)) {
             imageProxy.close()
@@ -53,28 +100,71 @@ class CameraFaceFrameAnalyzer(
         }
 
         val rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        val inputImage = InputImage.fromMediaImage(mediaImage, rotationDegrees)
         val rotatedWidth = if (rotationDegrees == 90 || rotationDegrees == 270) imageProxy.height else imageProxy.width
         val rotatedHeight = if (rotationDegrees == 90 || rotationDegrees == 270) imageProxy.width else imageProxy.height
 
-        detector.process(inputImage)
-            .addOnSuccessListener { faces ->
-                val result = buildAnalysisResult(
-                    imageProxy = imageProxy,
-                    rotationDegrees = rotationDegrees,
-                    frameWidth = rotatedWidth,
-                    frameHeight = rotatedHeight,
-                    faces = faces
-                )
-                onFrameAnalyzed(result)
+        val task = try {
+            val inputImage = inputImageFactory(mediaImage, rotationDegrees)
+            synchronized(detectorLock) {
+                if (isClosed.get()) null else detector.process(inputImage)
             }
-            .addOnFailureListener {
-                onFrameAnalyzed(FaceFrameAnalysis(faceCount = 0, sample = null, mirroredNormalizedBox = null))
-            }
-            .addOnCompleteListener {
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (task == null) {
+            isProcessing.set(false)
+            imageProxy.close()
+            return
+        }
+
+        task.addOnCompleteListener(taskListenerExecutor) { completedTask ->
+            var resultToEmit: FaceFrameAnalysis? = null
+            try {
+                if (!isClosed.get()) {
+                    if (completedTask.isSuccessful) {
+                        val faces = completedTask.result ?: emptyList()
+                        resultToEmit = buildAnalysisResult(
+                            imageProxy = imageProxy,
+                            rotationDegrees = rotationDegrees,
+                            frameWidth = rotatedWidth,
+                            frameHeight = rotatedHeight,
+                            faces = faces
+                        )
+                    } else if (!completedTask.isCanceled) {
+                        resultToEmit = FaceFrameAnalysis(
+                            faceCount = 0,
+                            sample = null,
+                            mirroredNormalizedBox = null
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                if (!isClosed.get()) {
+                    resultToEmit = FaceFrameAnalysis(
+                        faceCount = 0,
+                        sample = null,
+                        mirroredNormalizedBox = null
+                    )
+                }
+            } finally {
                 isProcessing.set(false)
                 imageProxy.close()
             }
+
+            val pendingResult = resultToEmit
+            if (pendingResult != null && !isClosed.get()) {
+                try {
+                    callbackExecutor.execute {
+                        if (!isClosed.get()) {
+                            onFrameAnalyzed(pendingResult)
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    // Ignore late UI emission if caller executor was already shut down.
+                }
+            }
+        }
     }
 
     private fun buildAnalysisResult(
@@ -84,7 +174,7 @@ class CameraFaceFrameAnalyzer(
         frameHeight: Int,
         faces: List<Face>
     ): FaceFrameAnalysis {
-        if (faces.isEmpty()) {
+        if (isClosed.get() || faces.isEmpty()) {
             return FaceFrameAnalysis(faceCount = 0, sample = null, mirroredNormalizedBox = null)
         }
 
@@ -103,9 +193,13 @@ class CameraFaceFrameAnalyzer(
             bottom = (box.bottom / safeH).coerceIn(0f, 1f)
         )
 
-        val rotatedBitmap = rotateBitmap(imageProxy.toBitmap(), rotationDegrees)
+        if (isClosed.get()) {
+            return FaceFrameAnalysis(faceCount = 0, sample = null, mirroredNormalizedBox = null)
+        }
+
+        val rotatedBitmap = bitmapExtractor(imageProxy, rotationDegrees)
         val embedding = try {
-            embedder.extractEmbedding(rotatedBitmap, box)
+            if (isClosed.get()) null else embedder.extractEmbedding(rotatedBitmap, box)
         } finally {
             rotatedBitmap.recycle()
         }
@@ -127,17 +221,37 @@ class CameraFaceFrameAnalyzer(
         )
     }
 
-    private fun rotateBitmap(source: Bitmap, rotationDegrees: Int): Bitmap {
-        if (rotationDegrees == 0) return source
-        val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-        val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
-        if (rotated !== source) {
-            source.recycle()
+    override fun close() {
+        if (!isClosed.compareAndSet(false, true)) return
+        synchronized(detectorLock) {
+            runCatching { detector.close() }
         }
-        return rotated
+        if (ownsInferenceExecutor && inferenceExecutor is ExecutorService) {
+            inferenceExecutor.shutdown()
+        }
     }
 
-    override fun close() {
-        detector.close()
+    private object MainThreadExecutor : Executor {
+        private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+        override fun execute(command: Runnable) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                command.run()
+            } else {
+                mainHandler.post(command)
+            }
+        }
+    }
+
+    private companion object {
+        fun rotateBitmap(source: Bitmap, rotationDegrees: Int): Bitmap {
+            if (rotationDegrees == 0) return source
+            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+            if (rotated !== source) {
+                source.recycle()
+            }
+            return rotated
+        }
     }
 }

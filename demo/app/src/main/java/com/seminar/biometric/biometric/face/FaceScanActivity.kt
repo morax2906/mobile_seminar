@@ -217,6 +217,12 @@ private fun FaceScanScreen(
         runCatching { MobileFaceNetEmbedder(context) }.getOrNull()
     }
 
+    DisposableEffect(embedder) {
+        onDispose {
+            embedder?.close()
+        }
+    }
+
     LaunchedEffect(embedder) {
         if (embedder == null && !finished) {
             finished = true
@@ -233,6 +239,44 @@ private fun FaceScanScreen(
     if (embedder == null) return
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    DisposableEffect(analysisExecutor) {
+        onDispose {
+            analysisExecutor.shutdown()
+        }
+    }
+
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+    val cameraSession = remember {
+        object {
+            var cameraProvider: ProcessCameraProvider? = null
+            var imageAnalysis: ImageAnalysis? = null
+            var analyzer: CameraFaceFrameAnalyzer? = null
+        }
+    }
+
+    fun stopCameraAnalysis() {
+        runCatching { cameraSession.imageAnalysis?.clearAnalyzer() }
+        runCatching { cameraSession.cameraProvider?.unbindAll() }
+        cameraSession.imageAnalysis = null
+        cameraSession.cameraProvider = null
+        cameraSession.analyzer?.close()
+    }
+
+    fun finishWithResult(resultIntent: Intent) {
+        if (finished) return
+        finished = true
+        stopCameraAnalysis()
+        onResult(resultIntent)
+    }
+
+    val handleCancel = {
+        if (!finished) {
+            finished = true
+            stopCameraAnalysis()
+            onCancel()
+        }
+    }
+
     val previewView = remember {
         PreviewView(context).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -241,7 +285,10 @@ private fun FaceScanScreen(
     }
 
     val analyzer = remember(embedder, mode, username) {
-        CameraFaceFrameAnalyzer(embedder) { analysis ->
+        CameraFaceFrameAnalyzer(
+            embedder = embedder,
+            callbackExecutor = mainExecutor
+        ) { analysis ->
             if (finished) return@CameraFaceFrameAnalyzer
 
             faceBox = analysis.mirroredNormalizedBox
@@ -292,8 +339,7 @@ private fun FaceScanScreen(
                     is FaceEnrollmentUpdate.Completed -> {
                         qualityOk = true
                         collectedFrames = FaceAuthEngine.DEFAULT_REQUIRED_ENROLLMENT_FRAMES
-                        finished = true
-                        onResult(
+                        finishWithResult(
                             Intent().apply {
                                 putExtra(FaceScanActivity.EXTRA_RESULT_TYPE, FaceScanActivity.RESULT_SUCCESS)
                                 putExtra(
@@ -310,8 +356,7 @@ private fun FaceScanScreen(
                 }
                 when (val update = engine.processVerificationSample(username, sample)) {
                     is FaceVerificationUpdate.NotEnrolled -> {
-                        finished = true
-                        onResult(
+                        finishWithResult(
                             Intent().apply {
                                 putExtra(FaceScanActivity.EXTRA_RESULT_TYPE, FaceScanActivity.RESULT_ERROR)
                                 putExtra(FaceScanActivity.EXTRA_ERROR_CODE, 902)
@@ -336,8 +381,7 @@ private fun FaceScanScreen(
                     is FaceVerificationUpdate.Matched -> {
                         qualityOk = true
                         latestScore = update.score
-                        finished = true
-                        onResult(
+                        finishWithResult(
                             Intent().apply {
                                 putExtra(FaceScanActivity.EXTRA_RESULT_TYPE, FaceScanActivity.RESULT_SUCCESS)
                                 putExtra(FaceScanActivity.EXTRA_SCORE, update.score)
@@ -352,8 +396,7 @@ private fun FaceScanScreen(
                     is FaceVerificationUpdate.Failed -> {
                         qualityOk = true
                         latestScore = update.lastScore
-                        finished = true
-                        onResult(
+                        finishWithResult(
                             Intent().apply {
                                 putExtra(FaceScanActivity.EXTRA_RESULT_TYPE, FaceScanActivity.RESULT_FAILED)
                                 putExtra(FaceScanActivity.EXTRA_SCORE, update.lastScore)
@@ -365,13 +408,17 @@ private fun FaceScanScreen(
             }
         }
     }
+    cameraSession.analyzer = analyzer
 
     DisposableEffect(lifecycleOwner, analyzer) {
+        var disposed = false
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val mainExecutor = ContextCompat.getMainExecutor(context)
 
         cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
+            if (disposed || finished) return@addListener
+            val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull() ?: return@addListener
+            if (disposed || finished) return@addListener
+
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
@@ -390,28 +437,38 @@ private fun FaceScanScreen(
                     preview,
                     imageAnalysis
                 )
+                cameraSession.cameraProvider = cameraProvider
+                cameraSession.imageAnalysis = imageAnalysis
             }.onFailure { err ->
-                if (!finished) {
-                    finished = true
-                    onResult(
-                        Intent().apply {
-                            putExtra(FaceScanActivity.EXTRA_RESULT_TYPE, FaceScanActivity.RESULT_ERROR)
-                            putExtra(FaceScanActivity.EXTRA_ERROR_CODE, 903)
-                            putExtra(
-                                FaceScanActivity.EXTRA_MESSAGE,
-                                "Không thể mở camera trước: ${err.localizedMessage ?: "Unknown error"}"
-                            )
-                        }
-                    )
-                }
+                runCatching { imageAnalysis.clearAnalyzer() }
+                runCatching { cameraProvider.unbindAll() }
+                finishWithResult(
+                    Intent().apply {
+                        putExtra(FaceScanActivity.EXTRA_RESULT_TYPE, FaceScanActivity.RESULT_ERROR)
+                        putExtra(FaceScanActivity.EXTRA_ERROR_CODE, 903)
+                        putExtra(
+                            FaceScanActivity.EXTRA_MESSAGE,
+                            "Không thể mở camera trước: ${err.localizedMessage ?: "Unknown error"}"
+                        )
+                    }
+                )
             }
         }, mainExecutor)
 
         onDispose {
-            runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+            disposed = true
+            runCatching { cameraSession.imageAnalysis?.clearAnalyzer() }
+            runCatching {
+                val provider = cameraSession.cameraProvider ?: if (cameraProviderFuture.isDone) {
+                    runCatching { cameraProviderFuture.get() }.getOrNull()
+                } else {
+                    null
+                }
+                provider?.unbindAll()
+            }
+            cameraSession.imageAnalysis = null
+            cameraSession.cameraProvider = null
             analyzer.close()
-            embedder.close()
-            analysisExecutor.shutdown()
         }
     }
 
@@ -488,7 +545,7 @@ private fun FaceScanScreen(
                             )
                         }
                     }
-                    IconButton(onClick = onCancel) {
+                    IconButton(onClick = handleCancel) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Hủy bỏ",
@@ -595,7 +652,7 @@ private fun FaceScanScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 OutlinedButton(
-                    onClick = onCancel,
+                    onClick = handleCancel,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
