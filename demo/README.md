@@ -54,6 +54,7 @@
 2. Thực hiện **Enrollment** (thu 5 frame đạt chuẩn: mắt mở, nhìn thẳng, cự ly mặt, **Người thật** `✓`).
 3. Thử **Verification 1:1** với khuôn mặt thật (xác thực thành công kèm `Matching Score` & `Threshold`) và thử đưa ảnh khuôn mặt trên màn hình điện thoại khác vào để minh họa **Liveness Score** giảm và bị chặn bởi **Passive Liveness Gate**.
 4. Dùng biểu tượng chỉnh ngưỡng (`Tune`) để minh họa sự đánh đổi FAR/FRR và độ nhạy chống giả mạo bằng hai thanh trượt **Threshold** và **Liveness Threshold**.
+5. Xem chi tiết kiến trúc, đường ống xử lý, đặc tả tensor và máy trạng thái tại [Tài liệu Mô tả Kỹ thuật Face Biometric](../docs/biometric-face-architecture.md).
 
 ---
 
