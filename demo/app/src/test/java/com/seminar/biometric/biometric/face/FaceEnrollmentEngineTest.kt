@@ -56,14 +56,15 @@ class FaceEnrollmentEngineTest {
         val store = InMemoryFaceTemplateStore()
         val engine = FaceAuthEngine(templateStore = store)
 
-        fun validSample(embedding: FloatArray) = DetectedFaceSample(
+        fun validSample(embedding: FloatArray, livenessScore: Float? = 0.95f) = DetectedFaceSample(
             boundingBoxWidthRatio = 0.45f,
             leftEyeOpenProbability = 0.95f,
             rightEyeOpenProbability = 0.95f,
             headEulerAngleX = 0f,
             headEulerAngleY = 0f,
             headEulerAngleZ = 0f,
-            embedding = embedding
+            embedding = embedding,
+            livenessScore = livenessScore
         )
 
         val u1 = engine.processEnrollmentSample("userA@seminar.vn", validSample(floatArrayOf(1f, 0f)))
@@ -86,5 +87,63 @@ class FaceEnrollmentEngineTest {
         // Sum of [1,0]*3 + [0,2]*2 = [3, 4]; avg = [0.6, 0.8]; L2-normalized = [0.6, 0.8]
         assertEquals(0.6f, saved!![0], 0.0001f)
         assertEquals(0.8f, saved[1], 0.0001f)
+    }
+
+    @Test
+    fun `enrollment rejects spoofed or unverified liveness frames without poisoning template`() {
+        val store = InMemoryFaceTemplateStore().apply {
+            saveLivenessThreshold(0.60f)
+        }
+        val engine = FaceAuthEngine(templateStore = store)
+
+        val spoofed = DetectedFaceSample(
+            boundingBoxWidthRatio = 0.45f,
+            leftEyeOpenProbability = 0.95f,
+            rightEyeOpenProbability = 0.95f,
+            headEulerAngleX = 0f,
+            headEulerAngleY = 0f,
+            headEulerAngleZ = 0f,
+            embedding = floatArrayOf(0f, 1f),
+            livenessScore = 0.25f
+        )
+        val unverified = DetectedFaceSample(
+            boundingBoxWidthRatio = 0.45f,
+            leftEyeOpenProbability = 0.95f,
+            rightEyeOpenProbability = 0.95f,
+            headEulerAngleX = 0f,
+            headEulerAngleY = 0f,
+            headEulerAngleZ = 0f,
+            embedding = floatArrayOf(0f, 1f),
+            livenessScore = null
+        )
+
+        val spoofResult = engine.processEnrollmentSample("sinhvien@seminar.vn", spoofed)
+        assertTrue(spoofResult is FaceEnrollmentUpdate.QualityRejected && spoofResult.issue == FaceQualityIssue.SPOOF_DETECTED)
+        assertEquals(0, (spoofResult as FaceEnrollmentUpdate.QualityRejected).collectedFrames)
+
+        val unverifiedResult = engine.processEnrollmentSample("sinhvien@seminar.vn", unverified)
+        assertTrue(unverifiedResult is FaceEnrollmentUpdate.QualityRejected && unverifiedResult.issue == FaceQualityIssue.LIVENESS_UNVERIFIED)
+        assertEquals(0, (unverifiedResult as FaceEnrollmentUpdate.QualityRejected).collectedFrames)
+
+        repeat(5) {
+            engine.processEnrollmentSample(
+                "sinhvien@seminar.vn",
+                DetectedFaceSample(
+                    boundingBoxWidthRatio = 0.45f,
+                    leftEyeOpenProbability = 0.95f,
+                    rightEyeOpenProbability = 0.95f,
+                    headEulerAngleX = 0f,
+                    headEulerAngleY = 0f,
+                    headEulerAngleZ = 0f,
+                    embedding = floatArrayOf(1f, 0f),
+                    livenessScore = 0.90f
+                )
+            )
+        }
+
+        val saved = store.getTemplate("sinhvien@seminar.vn")
+        assertNotNull(saved)
+        assertEquals(1.0f, saved!![0], 0.0001f)
+        assertEquals(0.0f, saved[1], 0.0001f)
     }
 }

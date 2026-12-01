@@ -10,7 +10,8 @@ data class DetectedFaceSample(
     val headEulerAngleX: Float,
     val headEulerAngleY: Float,
     val headEulerAngleZ: Float,
-    val embedding: FloatArray?
+    val embedding: FloatArray?,
+    val livenessScore: Float? = null
 )
 
 enum class FaceQualityIssue(val guidanceMessage: String) {
@@ -19,6 +20,8 @@ enum class FaceQualityIssue(val guidanceMessage: String) {
     FACE_TOO_SMALL("Đưa khuôn mặt lại gần camera hơn."),
     FACE_NOT_FRONTAL("Giữ khuôn mặt nhìn thẳng vào camera."),
     EYES_CLOSED("Vui lòng mở mắt tự nhiên khi quét."),
+    LIVENESS_UNVERIFIED("Chưa xác minh được người thật. Giữ mặt rõ nét trước camera."),
+    SPOOF_DETECTED("Phát hiện nghi vấn ảnh/màn hình giả mạo. Vui lòng dùng khuôn mặt thật."),
     EMBEDDING_MISSING("Chưa trích xuất được đặc trưng khuôn mặt.")
 }
 
@@ -71,8 +74,11 @@ interface FaceTemplateStore {
     fun getTemplate(username: String): FloatArray?
     fun getThreshold(defaultThreshold: Float = DEFAULT_THRESHOLD): Float
     fun saveThreshold(threshold: Float)
+    fun getLivenessThreshold(defaultThreshold: Float = DEFAULT_LIVENESS_THRESHOLD): Float
+    fun saveLivenessThreshold(threshold: Float)
 
     companion object {
         const val DEFAULT_THRESHOLD = 0.75f
+        const val DEFAULT_LIVENESS_THRESHOLD = 0.55f
     }
 }

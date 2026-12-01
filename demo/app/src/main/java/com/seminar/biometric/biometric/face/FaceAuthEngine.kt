@@ -132,6 +132,10 @@ class FaceAuthEngine(
         if (leftOpen < MIN_EYE_OPEN_PROBABILITY || rightOpen < MIN_EYE_OPEN_PROBABILITY) {
             return FaceQualityIssue.EYES_CLOSED
         }
+        val livenessScore = sample.livenessScore ?: return FaceQualityIssue.LIVENESS_UNVERIFIED
+        if (livenessScore < templateStore.getLivenessThreshold()) {
+            return FaceQualityIssue.SPOOF_DETECTED
+        }
         if (sample.embedding == null || sample.embedding.isEmpty()) {
             return FaceQualityIssue.EMBEDDING_MISSING
         }

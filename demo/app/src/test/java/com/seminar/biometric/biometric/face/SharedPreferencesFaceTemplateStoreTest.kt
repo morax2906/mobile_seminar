@@ -30,6 +30,23 @@ class SharedPreferencesFaceTemplateStoreTest {
         store.saveThreshold(0.82f)
         assertEquals(0.82f, store.getThreshold(), 0.0001f)
     }
+
+    @Test
+    fun `persists and clamps liveness threshold independently from matching threshold`() {
+        val prefs = InMemorySharedPreferences()
+        val store = SharedPreferencesFaceTemplateStore(prefs)
+
+        assertEquals(FaceTemplateStore.DEFAULT_LIVENESS_THRESHOLD, store.getLivenessThreshold(), 0.0001f)
+
+        store.saveLivenessThreshold(0.70f)
+        assertEquals(0.70f, store.getLivenessThreshold(), 0.0001f)
+
+        store.saveLivenessThreshold(0.10f)
+        assertEquals(SharedPreferencesFaceTemplateStore.MIN_LIVENESS_THRESHOLD, store.getLivenessThreshold(), 0.0001f)
+
+        store.saveLivenessThreshold(0.99f)
+        assertEquals(SharedPreferencesFaceTemplateStore.MAX_LIVENESS_THRESHOLD, store.getLivenessThreshold(), 0.0001f)
+    }
 }
 
 private class InMemorySharedPreferences : SharedPreferences {

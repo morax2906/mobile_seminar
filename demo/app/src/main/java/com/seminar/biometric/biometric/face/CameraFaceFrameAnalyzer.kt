@@ -39,6 +39,8 @@ data class FaceFrameAnalysis(
  */
 class CameraFaceFrameAnalyzer internal constructor(
     private val embedder: FaceEmbedder,
+    private val livenessDetector: FaceLivenessDetector? = null,
+    private val livenessThresholdProvider: () -> Float = { FaceTemplateStore.DEFAULT_LIVENESS_THRESHOLD },
     private val detector: FaceDetector,
     private val inputImageFactory: (Image, Int) -> InputImage,
     private val bitmapExtractor: (ImageProxy, Int) -> Bitmap,
@@ -50,10 +52,14 @@ class CameraFaceFrameAnalyzer internal constructor(
 
     constructor(
         embedder: FaceEmbedder,
+        livenessDetector: FaceLivenessDetector? = null,
+        livenessThresholdProvider: () -> Float = { FaceTemplateStore.DEFAULT_LIVENESS_THRESHOLD },
         callbackExecutor: Executor = MainThreadExecutor,
         onFrameAnalyzed: (FaceFrameAnalysis) -> Unit
     ) : this(
         embedder = embedder,
+        livenessDetector = livenessDetector,
+        livenessThresholdProvider = livenessThresholdProvider,
         detector = FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
@@ -198,8 +204,20 @@ class CameraFaceFrameAnalyzer internal constructor(
         }
 
         val rotatedBitmap = bitmapExtractor(imageProxy, rotationDegrees)
+        var livenessScore: Float? = null
         val embedding = try {
-            if (isClosed.get()) null else embedder.extractEmbedding(rotatedBitmap, box)
+            if (isClosed.get()) {
+                null
+            } else if (livenessDetector != null) {
+                livenessScore = livenessDetector.extractLivenessScore(rotatedBitmap, box)
+                if (!isClosed.get() && livenessScore != null && livenessScore >= livenessThresholdProvider()) {
+                    embedder.extractEmbedding(rotatedBitmap, box)
+                } else {
+                    null
+                }
+            } else {
+                embedder.extractEmbedding(rotatedBitmap, box)
+            }
         } finally {
             rotatedBitmap.recycle()
         }
@@ -211,7 +229,8 @@ class CameraFaceFrameAnalyzer internal constructor(
             headEulerAngleX = primaryFace.headEulerAngleX,
             headEulerAngleY = primaryFace.headEulerAngleY,
             headEulerAngleZ = primaryFace.headEulerAngleZ,
-            embedding = embedding
+            embedding = embedding,
+            livenessScore = livenessScore
         )
 
         return FaceFrameAnalysis(

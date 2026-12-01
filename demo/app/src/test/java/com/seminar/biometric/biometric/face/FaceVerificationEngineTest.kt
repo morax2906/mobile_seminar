@@ -6,14 +6,15 @@ import org.junit.Test
 
 class FaceVerificationEngineTest {
 
-    private fun validSample(embedding: FloatArray) = DetectedFaceSample(
+    private fun validSample(embedding: FloatArray, livenessScore: Float? = 0.95f) = DetectedFaceSample(
         boundingBoxWidthRatio = 0.45f,
         leftEyeOpenProbability = 0.95f,
         rightEyeOpenProbability = 0.95f,
         headEulerAngleX = 0f,
         headEulerAngleY = 0f,
         headEulerAngleZ = 0f,
-        embedding = embedding
+        embedding = embedding,
+        livenessScore = livenessScore
     )
 
     @Test
@@ -86,5 +87,36 @@ class FaceVerificationEngineTest {
         assertTrue(matched is FaceVerificationUpdate.Matched)
         assertEquals(0.7071f, (matched as FaceVerificationUpdate.Matched).score, 0.001f)
         assertEquals(0.65f, matched.threshold, 0.001f)
+    }
+
+    @Test
+    fun `verification blocks spoofed frames regardless of embedding match and responds to liveness threshold changes`() {
+        val store = InMemoryFaceTemplateStore().apply {
+            saveTemplate("sinhvien@seminar.vn", floatArrayOf(1f, 0f))
+            saveThreshold(0.75f)
+            saveLivenessThreshold(0.65f)
+        }
+        val engine = FaceAuthEngine(templateStore = store, maxConsecutiveMismatches = 4)
+
+        val spoofHighSimilarity = validSample(floatArrayOf(1f, 0f), livenessScore = 0.40f)
+        repeat(5) {
+            val update = engine.processVerificationSample("sinhvien@seminar.vn", spoofHighSimilarity)
+            assertTrue(update is FaceVerificationUpdate.QualityRejected && update.issue == FaceQualityIssue.SPOOF_DETECTED)
+        }
+
+        val unverified = validSample(floatArrayOf(1f, 0f), livenessScore = null)
+        val unverifiedUpdate = engine.processVerificationSample("sinhvien@seminar.vn", unverified)
+        assertTrue(unverifiedUpdate is FaceVerificationUpdate.QualityRejected && unverifiedUpdate.issue == FaceQualityIssue.LIVENESS_UNVERIFIED)
+
+        val borderlineLive = validSample(floatArrayOf(1f, 0f), livenessScore = 0.60f)
+        val rejectedAtHighThreshold = engine.processVerificationSample("sinhvien@seminar.vn", borderlineLive)
+        assertTrue(
+            rejectedAtHighThreshold is FaceVerificationUpdate.QualityRejected &&
+                rejectedAtHighThreshold.issue == FaceQualityIssue.SPOOF_DETECTED
+        )
+
+        store.saveLivenessThreshold(0.55f)
+        val matchedAfterLowering = engine.processVerificationSample("sinhvien@seminar.vn", borderlineLive)
+        assertTrue(matchedAfterLowering is FaceVerificationUpdate.Matched)
     }
 }

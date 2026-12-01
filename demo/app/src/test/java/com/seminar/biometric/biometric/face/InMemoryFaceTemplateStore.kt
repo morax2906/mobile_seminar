@@ -3,6 +3,7 @@ package com.seminar.biometric.biometric.face
 class InMemoryFaceTemplateStore : FaceTemplateStore {
     private val templates = mutableMapOf<String, FloatArray>()
     private var threshold: Float = FaceTemplateStore.DEFAULT_THRESHOLD
+    private var livenessThreshold: Float = FaceTemplateStore.DEFAULT_LIVENESS_THRESHOLD
 
     private fun normalizeKey(username: String): String = username.trim().lowercase()
 
@@ -18,5 +19,11 @@ class InMemoryFaceTemplateStore : FaceTemplateStore {
 
     override fun saveThreshold(threshold: Float) {
         this.threshold = threshold
+    }
+
+    override fun getLivenessThreshold(defaultThreshold: Float): Float = livenessThreshold
+
+    override fun saveLivenessThreshold(threshold: Float) {
+        this.livenessThreshold = threshold
     }
 }

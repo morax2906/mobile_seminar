@@ -77,6 +77,7 @@ import com.seminar.biometric.ui.theme.PrimaryBlue
 import com.seminar.biometric.ui.theme.SuccessGreen
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
@@ -203,10 +204,14 @@ private fun FaceScanScreen(
     var eyesOpenOk by remember { mutableStateOf(false) }
     var frontalOk by remember { mutableStateOf(false) }
     var sizeOk by remember { mutableStateOf(false) }
+    var livenessOk by remember { mutableStateOf(false) }
 
     var collectedFrames by remember { mutableIntStateOf(0) }
     var latestScore by remember { mutableStateOf<Float?>(null) }
+    var latestLivenessScore by remember { mutableStateOf<Float?>(null) }
     var threshold by remember { mutableFloatStateOf(templateStore.getThreshold()) }
+    var livenessThreshold by remember { mutableFloatStateOf(templateStore.getLivenessThreshold()) }
+    val livenessThresholdRef = remember { AtomicReference(livenessThreshold) }
     var mismatchCount by remember { mutableIntStateOf(0) }
     var showThresholdControls by remember { mutableStateOf(!isEnroll) }
     var lastEnrollAcceptedMillis by remember { mutableStateOf(0L) }
@@ -216,6 +221,9 @@ private fun FaceScanScreen(
     val embedder = remember(context) {
         runCatching { MobileFaceNetEmbedder(context) }.getOrNull()
     }
+    val livenessDetector = remember(context) {
+        runCatching { SilentFaceAntiSpoofingDetector(context) }.getOrNull()
+    }
 
     DisposableEffect(embedder) {
         onDispose {
@@ -223,20 +231,31 @@ private fun FaceScanScreen(
         }
     }
 
-    LaunchedEffect(embedder) {
-        if (embedder == null && !finished) {
+    DisposableEffect(livenessDetector) {
+        onDispose {
+            livenessDetector?.close()
+        }
+    }
+
+    LaunchedEffect(embedder, livenessDetector) {
+        if ((embedder == null || livenessDetector == null) && !finished) {
             finished = true
+            val errorMessage = if (embedder == null) {
+                "Không thể nạp model MobileFaceNet (.tflite)."
+            } else {
+                "Không thể nạp model chống giả mạo SilentFace (.tflite)."
+            }
             onResult(
                 Intent().apply {
                     putExtra(FaceScanActivity.EXTRA_RESULT_TYPE, FaceScanActivity.RESULT_ERROR)
                     putExtra(FaceScanActivity.EXTRA_ERROR_CODE, 901)
-                    putExtra(FaceScanActivity.EXTRA_MESSAGE, "Không thể nạp model MobileFaceNet (.tflite).")
+                    putExtra(FaceScanActivity.EXTRA_MESSAGE, errorMessage)
                 }
             )
         }
     }
 
-    if (embedder == null) return
+    if (embedder == null || livenessDetector == null) return
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(analysisExecutor) {
@@ -284,9 +303,11 @@ private fun FaceScanScreen(
         }
     }
 
-    val analyzer = remember(embedder, mode, username) {
+    val analyzer = remember(embedder, livenessDetector, mode, username) {
         CameraFaceFrameAnalyzer(
             embedder = embedder,
+            livenessDetector = livenessDetector,
+            livenessThresholdProvider = { livenessThresholdRef.get() },
             callbackExecutor = mainExecutor
         ) { analysis ->
             if (finished) return@CameraFaceFrameAnalyzer
@@ -299,6 +320,8 @@ private fun FaceScanScreen(
                 eyesOpenOk = false
                 frontalOk = false
                 sizeOk = false
+                livenessOk = false
+                latestLivenessScore = null
                 statusText = FaceQualityIssue.MULTIPLE_FACES.guidanceMessage
                 return@CameraFaceFrameAnalyzer
             }
@@ -308,6 +331,8 @@ private fun FaceScanScreen(
                 eyesOpenOk = false
                 frontalOk = false
                 sizeOk = false
+                livenessOk = false
+                latestLivenessScore = null
                 statusText = FaceQualityIssue.NO_FACE.guidanceMessage
                 return@CameraFaceFrameAnalyzer
             }
@@ -318,10 +343,12 @@ private fun FaceScanScreen(
                 abs(sample.headEulerAngleZ) <= FaceAuthEngine.MAX_HEAD_ANGLE_DEGREES
             eyesOpenOk = (sample.leftEyeOpenProbability ?: 0f) >= FaceAuthEngine.MIN_EYE_OPEN_PROBABILITY &&
                 (sample.rightEyeOpenProbability ?: 0f) >= FaceAuthEngine.MIN_EYE_OPEN_PROBABILITY
+            latestLivenessScore = sample.livenessScore
+            livenessOk = (sample.livenessScore ?: 0f) >= livenessThreshold
 
             val now = System.currentTimeMillis()
             if (isEnroll) {
-                if (sizeOk && frontalOk && eyesOpenOk && now - lastEnrollAcceptedMillis < 300L) {
+                if (sizeOk && frontalOk && eyesOpenOk && livenessOk && now - lastEnrollAcceptedMillis < 300L) {
                     return@CameraFaceFrameAnalyzer
                 }
                 when (val update = engine.processEnrollmentSample(username, sample)) {
@@ -351,7 +378,7 @@ private fun FaceScanScreen(
                     }
                 }
             } else {
-                if (sizeOk && frontalOk && eyesOpenOk && now - lastVerifyEvaluatedMillis < 350L) {
+                if (sizeOk && frontalOk && eyesOpenOk && livenessOk && now - lastVerifyEvaluatedMillis < 350L) {
                     return@CameraFaceFrameAnalyzer
                 }
                 when (val update = engine.processVerificationSample(username, sample)) {
@@ -482,6 +509,7 @@ private fun FaceScanScreen(
         Canvas(modifier = Modifier.fillMaxSize()) {
             faceBox?.let { box ->
                 val strokeColor = when {
+                    !livenessOk && latestLivenessScore != null -> ErrorRed
                     !qualityOk -> Color(0xFFFFB300)
                     mismatchCount > 0 && !isEnroll -> ErrorRed
                     else -> SuccessGreen
@@ -536,14 +564,12 @@ private fun FaceScanScreen(
                     }
                 }
                 Row {
-                    if (!isEnroll) {
-                        IconButton(onClick = { showThresholdControls = !showThresholdControls }) {
-                            Icon(
-                                imageVector = Icons.Default.Tune,
-                                contentDescription = "Chỉnh Threshold",
-                                tint = Color.White
-                            )
-                        }
+                    IconButton(onClick = { showThresholdControls = !showThresholdControls }) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = "Chỉnh Threshold",
+                            tint = Color.White
+                        )
                     }
                     IconButton(onClick = handleCancel) {
                         Icon(
@@ -563,7 +589,14 @@ private fun FaceScanScreen(
             ) {
                 QualityPill(label = "Mắt mở", ok = eyesOpenOk, modifier = Modifier.weight(1f))
                 QualityPill(label = "Nhìn thẳng", ok = frontalOk, modifier = Modifier.weight(1f))
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 QualityPill(label = "Cự ly mặt", ok = sizeOk, modifier = Modifier.weight(1f))
+                QualityPill(label = "Người thật", ok = livenessOk, modifier = Modifier.weight(1f))
             }
         }
 
@@ -605,15 +638,36 @@ private fun FaceScanScreen(
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        TelemetryStat(
+                            label = "Liveness Score",
+                            value = latestLivenessScore?.let { String.format(Locale.US, "%.3f", it) } ?: "--",
+                            valueColor = if ((latestLivenessScore ?: 0f) >= livenessThreshold) SuccessGreen else ErrorRed
+                        )
+                        TelemetryStat(
+                            label = "Liveness Threshold",
+                            value = String.format(Locale.US, "%.2f", livenessThreshold),
+                            valueColor = PrimaryBlue
+                        )
+                    }
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         TelemetryStat(
-                            label = "Matching Score",
+                            label = "Matching",
                             value = latestScore?.let { String.format(Locale.US, "%.3f", it) } ?: "--",
                             valueColor = if ((latestScore ?: 0f) >= threshold) SuccessGreen else Color(0xFFFFB300)
+                        )
+                        TelemetryStat(
+                            label = "Liveness",
+                            value = latestLivenessScore?.let { String.format(Locale.US, "%.3f", it) } ?: "--",
+                            valueColor = if ((latestLivenessScore ?: 0f) >= livenessThreshold) SuccessGreen else ErrorRed
                         )
                         TelemetryStat(
                             label = "Threshold",
@@ -621,16 +675,18 @@ private fun FaceScanScreen(
                             valueColor = PrimaryBlue
                         )
                         TelemetryStat(
-                            label = "Lần không khớp",
-                            value = "$mismatchCount / ${FaceAuthEngine.DEFAULT_MAX_CONSECUTIVE_MISMATCHES}",
+                            label = "Không khớp",
+                            value = "$mismatchCount/${FaceAuthEngine.DEFAULT_MAX_CONSECUTIVE_MISMATCHES}",
                             valueColor = if (mismatchCount > 0) ErrorRed else Color.LightGray
                         )
                     }
+                }
 
-                    if (showThresholdControls) {
+                if (showThresholdControls) {
+                    if (!isEnroll) {
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Demo FAR / FRR — Điều chỉnh Threshold: ${String.format(Locale.US, "%.2f", threshold)}",
+                            text = "Demo FAR / FRR — Matching Threshold: ${String.format(Locale.US, "%.2f", threshold)}",
                             color = Color.LightGray,
                             fontSize = 12.sp
                         )
@@ -647,6 +703,26 @@ private fun FaceScanScreen(
                             )
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Passive Liveness — Ngưỡng người thật: ${String.format(Locale.US, "%.2f", livenessThreshold)}",
+                        color = Color.LightGray,
+                        fontSize = 12.sp
+                    )
+                    Slider(
+                        value = livenessThreshold,
+                        onValueChange = { newValue ->
+                            livenessThreshold = newValue
+                            livenessThresholdRef.set(newValue)
+                            templateStore.saveLivenessThreshold(newValue)
+                        },
+                        valueRange = SharedPreferencesFaceTemplateStore.MIN_LIVENESS_THRESHOLD..SharedPreferencesFaceTemplateStore.MAX_LIVENESS_THRESHOLD,
+                        colors = SliderDefaults.colors(
+                            thumbColor = SuccessGreen,
+                            activeTrackColor = SuccessGreen
+                        )
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))

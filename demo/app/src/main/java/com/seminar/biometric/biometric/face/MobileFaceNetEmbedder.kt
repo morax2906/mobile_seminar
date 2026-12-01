@@ -3,13 +3,10 @@ package com.seminar.biometric.biometric.face
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
-import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.InterpreterApi
 import java.io.Closeable
-import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.channels.FileChannel
 import kotlin.math.max
 import kotlin.math.min
 
@@ -22,7 +19,7 @@ interface FaceEmbedder : Closeable {
  * trích xuất vector đặc trưng khuôn mặt từ ảnh Bitmap đã cắt.
  */
 class MobileFaceNetEmbedder internal constructor(
-    private val interpreter: InterpreterApi,
+    interpreter: InterpreterApi,
     private val preprocessBitmap: ((Bitmap, Rect, Int, Int) -> ByteBuffer?)? = null
 ) : FaceEmbedder {
 
@@ -30,17 +27,14 @@ class MobileFaceNetEmbedder internal constructor(
         context: Context,
         modelAssetName: String = DEFAULT_MODEL_ASSET
     ) : this(
-        interpreter = createInterpreter(context, modelAssetName),
+        interpreter = TfliteInterpreterRunner.openFromAssets(context, modelAssetName),
         preprocessBitmap = null
     )
 
+    private val runner = TfliteInterpreterRunner(interpreter)
     private val inputWidth: Int
     private val inputHeight: Int
     private val embeddingDimension: Int
-    private val interpreterLock = Any()
-
-    @Volatile
-    private var isClosed = false
 
     init {
         try {
@@ -51,13 +45,13 @@ class MobileFaceNetEmbedder internal constructor(
             val outputShape = interpreter.getOutputTensor(0).shape() // [1, D]
             embeddingDimension = if (outputShape.size >= 2) outputShape[1] else DEFAULT_EMBEDDING_DIM
         } catch (t: Throwable) {
-            runCatching { interpreter.close() }
+            runCatching { runner.close() }
             throw t
         }
     }
 
     override fun extractEmbedding(frameBitmap: Bitmap, faceBoundingBox: Rect): FloatArray? {
-        if (isClosed) return null
+        if (runner.isClosed) return null
 
         val inputBuffer = if (preprocessBitmap != null) {
             preprocessBitmap.invoke(frameBitmap, faceBoundingBox, inputWidth, inputHeight) ?: return null
@@ -74,11 +68,11 @@ class MobileFaceNetEmbedder internal constructor(
         }
 
         val output = Array(1) { FloatArray(embeddingDimension) }
-        synchronized(interpreterLock) {
-            if (isClosed) return null
+        val ran = runner.runIfOpen { interpreter ->
             interpreter.run(inputBuffer, output)
-        }
-        return output[0]
+            true
+        } ?: return null
+        return if (ran) output[0] else null
     }
 
     private fun cropFaceWithPadding(bitmap: Bitmap, box: Rect): Bitmap? {
@@ -118,11 +112,7 @@ class MobileFaceNetEmbedder internal constructor(
     }
 
     override fun close() {
-        synchronized(interpreterLock) {
-            if (isClosed) return
-            isClosed = true
-            interpreter.close()
-        }
+        runner.close()
     }
 
     companion object {
@@ -131,22 +121,5 @@ class MobileFaceNetEmbedder internal constructor(
         private const val DEFAULT_EMBEDDING_DIM = 192
         private const val IMAGE_MEAN = 127.5f
         private const val IMAGE_STD = 128.0f
-
-        private fun createInterpreter(context: Context, assetName: String): Interpreter {
-            val assetFileDescriptor = context.assets.openFd(assetName)
-            val modelBuffer = assetFileDescriptor.use { afd ->
-                FileInputStream(afd.fileDescriptor).use { inputStream ->
-                    inputStream.channel.map(
-                        FileChannel.MapMode.READ_ONLY,
-                        afd.startOffset,
-                        afd.declaredLength
-                    )
-                }
-            }
-            val options = Interpreter.Options().apply {
-                setNumThreads(4)
-            }
-            return Interpreter(modelBuffer, options)
-        }
     }
 }
