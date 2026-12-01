@@ -11,9 +11,10 @@
   * Sử dụng thư viện chuẩn của Android: `androidx.biometric:biometric` (`BiometricPrompt` & `BiometricManager`).
   * Minh họa quy trình **Verification 1:1** (So khớp trực tiếp mẫu sinh trắc học với Template lưu an toàn trong phần cứng TEE/SE).
   * Xử lý đầy đủ các kịch bản: Thành công, Thất bại (sai vân tay), Người dùng bấm Hủy, Chưa đăng ký vân tay trên máy.
-* **Kiến trúc mở (Dành cho Đồng đội phát triển Nhận diện Khuôn mặt):**
-  * Áp dụng **Strategy Pattern** thông qua interface `BiometricAuthenticator`.
-  * Class `FaceAuthenticator` đã được dựng sẵn khung kết nối với ViewModel và giao diện. Đồng đội chỉ cần cài đặt logic khuôn mặt tại file này mà không cần sửa đổi giao diện chính.
+* **Xác thực Khuôn mặt & Passive Liveness (2D Face Anti-Spoofing):**
+  * Xử lý hoàn toàn trên thiết bị (*on-device*, không gọi API ngoài) bằng **CameraX** (camera trước) + **Google ML Kit Face Detection** + **LiteRT**.
+  * Kiểm tra **Passive Liveness** bằng mô hình `silentface.tflite` (`MiniFASNetV2`, input `80×80` BGR) để chặn ảnh chụp/màn hình giả mạo trước khi trích xuất đặc trưng.
+  * Trích xuất embedding 192 chiều qua `mobile_face_net.tflite` (**MobileFaceNet**), hỗ trợ **Enrollment** (gom 5 frame đạt chuẩn), **Verification 1:1** (Cosine Similarity), hiển thị **Matching Score**, **Liveness Score**, và thanh điều chỉnh **Threshold** / **Liveness Threshold** trực tiếp khi thuyết trình seminar.
 
 ---
 
@@ -47,18 +48,12 @@
 
 ---
 
-## 3. Hướng Dẫn Dành Cho Thành Viên Nhận Diện Khuôn Mặt (Face Recognition)
+## 3. Kiểm Thử Khuôn Mặt & Passive Liveness (Seminar Demo)
 
-Đồng đội sẽ làm việc trên nhánh **`feature/biometric-face`**.
-
-File cần làm việc:
-👉 `app/src/main/java/com/seminar/biometric/biometric/FaceAuthenticator.kt`
-
-Bạn có 2 lựa chọn triển khai:
-* **Lựa chọn 1 (Dùng BiometricPrompt hệ điều hành):** Cấu hình `BiometricPrompt` tương tự `FingerprintAuthenticator` trên các thiết bị Android hỗ trợ Face Unlock phần cứng.
-* **Lựa chọn 2 (Mở Camera quét mặt thời gian thực):**
-  * Tích hợp CameraX (`androidx.camera`) và Google ML Kit Face Detection (`com.google.mlkit:face-detection`).
-  * Khởi chạy màn hình quét mặt, kiểm tra khuôn mặt người dùng và trả về `BiometricAuthResult.Success` hoặc `BiometricAuthResult.Failed`.
+1. Nhập `username` tại màn hình đăng nhập (hoặc mở **Đăng ký Khuôn mặt** sau khi đăng nhập) và cấp quyền **Camera trước**.
+2. Thực hiện **Enrollment** (thu 5 frame đạt chuẩn: mắt mở, nhìn thẳng, cự ly mặt, **Người thật** `✓`).
+3. Thử **Verification 1:1** với khuôn mặt thật (xác thực thành công kèm `Matching Score` & `Threshold`) và thử đưa ảnh khuôn mặt trên màn hình điện thoại khác vào để minh họa **Liveness Score** giảm và bị chặn bởi **Passive Liveness Gate**.
+4. Dùng biểu tượng chỉnh ngưỡng (`Tune`) để minh họa sự đánh đổi FAR/FRR và độ nhạy chống giả mạo bằng hai thanh trượt **Threshold** và **Liveness Threshold**.
 
 ---
 
@@ -68,21 +63,36 @@ Bạn có 2 lựa chọn triển khai:
 demo/
 ├── app/
 │   ├── build.gradle.kts
-│   └── src/main/java/com/seminar/biometric/
-│       ├── MainActivity.kt               # Activity chính tích hợp Compose & BiometricPrompt
-│       ├── BiometricApp.kt               # Application class
-│       ├── biometric/                    # Tầng kiến trúc sinh trắc học
-│       │   ├── BiometricAuthenticator.kt # Interface cốt lõi
-│       │   ├── BiometricModels.kt        # Enums, Sealed classes kết quả & trạng thái
-│       │   ├── FingerprintAuthenticator.kt # Triển khai Vân tay qua BiometricPrompt
-│       │   └── FaceAuthenticator.kt      # Vị trí tích hợp Khuôn mặt cho đồng đội
-│       ├── data/                         # Tầng dữ liệu & phiên đăng nhập
-│       │   ├── AuthRepository.kt
-│       │   └── UserSession.kt
-│       └── ui/                           # Giao diện Jetpack Compose
-│           ├── theme/                    # Material 3 Theme, Typography, Colors
-│           ├── login/                    # LoginScreen & LoginViewModel
-│           └── home/                     # HomeScreen hiển thị kết quả xác thực
+│   └── src/
+│       ├── main/
+│       │   ├── assets/
+│       │   │   ├── mobile_face_net.tflite       # Model MobileFaceNet trích xuất embedding
+│       │   │   └── silentface.tflite            # Model MiniFASNetV2 kiểm tra Passive Liveness
+│       │   └── java/com/seminar/biometric/
+│       │       ├── MainActivity.kt               # Activity chính tích hợp Compose & BiometricPrompt
+│       │       ├── BiometricApp.kt               # Application class
+│       │       ├── biometric/                    # Tầng kiến trúc sinh trắc học
+│       │       │   ├── BiometricAuthenticator.kt # Interface cốt lõi
+│       │       │   ├── BiometricModels.kt        # Enums, Sealed classes kết quả & trạng thái
+│       │       │   ├── FingerprintAuthenticator.kt # Triển khai Vân tay qua BiometricPrompt
+│       │       │   ├── FaceAuthenticator.kt      # Điều phối luồng Enrollment & Verification khuôn mặt
+│       │       │   └── face/                     # Pipeline CameraX + ML Kit + LiteRT
+│       │       │       ├── CameraFaceFrameAnalyzer.kt
+│       │       │       ├── FaceAuthEngine.kt
+│       │       │       ├── FaceAuthModels.kt
+│       │       │       ├── FaceScanActivity.kt
+│       │       │       ├── MobileFaceNetEmbedder.kt
+│       │       │       ├── SharedPreferencesFaceTemplateStore.kt
+│       │       │       ├── SilentFaceAntiSpoofingDetector.kt
+│       │       │       └── TfliteInterpreterRunner.kt
+│       │       ├── data/                         # Tầng dữ liệu & phiên đăng nhập
+│       │       │   ├── AuthRepository.kt
+│       │       │   └── UserSession.kt
+│       │       └── ui/                           # Giao diện Jetpack Compose
+│       │           ├── theme/                    # Material 3 Theme, Typography, Colors
+│       │           ├── login/                    # LoginScreen & LoginViewModel
+│       │           └── home/                     # HomeScreen hiển thị kết quả xác thực
+│       └── test/                                 # JVM unit tests cho Engine, Store, ViewModel & Lifecycle
 └── gradle/
-    └── libs.versions.toml                # Quản lý phiên bản thư viện hiện đại
+    └── libs.versions.toml                        # Quản lý phiên bản thư viện hiện đại
 ```

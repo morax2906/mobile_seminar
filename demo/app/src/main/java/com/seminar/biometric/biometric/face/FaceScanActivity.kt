@@ -303,6 +303,16 @@ private fun FaceScanScreen(
         }
     }
 
+    fun resetQualityFlags(message: String) {
+        qualityOk = false
+        eyesOpenOk = false
+        frontalOk = false
+        sizeOk = false
+        livenessOk = false
+        latestLivenessScore = null
+        statusText = message
+    }
+
     val analyzer = remember(embedder, livenessDetector, mode, username) {
         CameraFaceFrameAnalyzer(
             embedder = embedder,
@@ -316,24 +326,12 @@ private fun FaceScanScreen(
             val sample = analysis.sample
 
             if (analysis.faceCount > 1) {
-                qualityOk = false
-                eyesOpenOk = false
-                frontalOk = false
-                sizeOk = false
-                livenessOk = false
-                latestLivenessScore = null
-                statusText = FaceQualityIssue.MULTIPLE_FACES.guidanceMessage
+                resetQualityFlags(FaceQualityIssue.MULTIPLE_FACES.guidanceMessage)
                 return@CameraFaceFrameAnalyzer
             }
 
             if (sample == null) {
-                qualityOk = false
-                eyesOpenOk = false
-                frontalOk = false
-                sizeOk = false
-                livenessOk = false
-                latestLivenessScore = null
-                statusText = FaceQualityIssue.NO_FACE.guidanceMessage
+                resetQualityFlags(FaceQualityIssue.NO_FACE.guidanceMessage)
                 return@CameraFaceFrameAnalyzer
             }
 
@@ -638,36 +636,15 @@ private fun FaceScanScreen(
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        TelemetryStat(
-                            label = "Liveness Score",
-                            value = latestLivenessScore?.let { String.format(Locale.US, "%.3f", it) } ?: "--",
-                            valueColor = if ((latestLivenessScore ?: 0f) >= livenessThreshold) SuccessGreen else ErrorRed
-                        )
-                        TelemetryStat(
-                            label = "Liveness Threshold",
-                            value = String.format(Locale.US, "%.2f", livenessThreshold),
-                            valueColor = PrimaryBlue
-                        )
-                    }
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         TelemetryStat(
-                            label = "Matching",
+                            label = "Matching Score",
                             value = latestScore?.let { String.format(Locale.US, "%.3f", it) } ?: "--",
                             valueColor = if ((latestScore ?: 0f) >= threshold) SuccessGreen else Color(0xFFFFB300)
-                        )
-                        TelemetryStat(
-                            label = "Liveness",
-                            value = latestLivenessScore?.let { String.format(Locale.US, "%.3f", it) } ?: "--",
-                            valueColor = if ((latestLivenessScore ?: 0f) >= livenessThreshold) SuccessGreen else ErrorRed
                         )
                         TelemetryStat(
                             label = "Threshold",
@@ -675,18 +652,35 @@ private fun FaceScanScreen(
                             valueColor = PrimaryBlue
                         )
                         TelemetryStat(
-                            label = "Không khớp",
-                            value = "$mismatchCount/${FaceAuthEngine.DEFAULT_MAX_CONSECUTIVE_MISMATCHES}",
+                            label = "Lần không khớp",
+                            value = "$mismatchCount / ${FaceAuthEngine.DEFAULT_MAX_CONSECUTIVE_MISMATCHES}",
                             valueColor = if (mismatchCount > 0) ErrorRed else Color.LightGray
                         )
                     }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    TelemetryStat(
+                        label = "Liveness Score",
+                        value = latestLivenessScore?.let { String.format(Locale.US, "%.3f", it) } ?: "--",
+                        valueColor = if ((latestLivenessScore ?: 0f) >= livenessThreshold) SuccessGreen else ErrorRed
+                    )
+                    TelemetryStat(
+                        label = "Liveness Threshold",
+                        value = String.format(Locale.US, "%.2f", livenessThreshold),
+                        valueColor = PrimaryBlue
+                    )
                 }
 
                 if (showThresholdControls) {
                     if (!isEnroll) {
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Demo FAR / FRR — Matching Threshold: ${String.format(Locale.US, "%.2f", threshold)}",
+                            text = "Demo FAR / FRR — Điều chỉnh Threshold: ${String.format(Locale.US, "%.2f", threshold)}",
                             color = Color.LightGray,
                             fontSize = 12.sp
                         )

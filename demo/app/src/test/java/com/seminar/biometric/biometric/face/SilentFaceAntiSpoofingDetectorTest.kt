@@ -22,28 +22,50 @@ import java.util.concurrent.atomic.AtomicInteger
 class SilentFaceAntiSpoofingDetectorTest {
 
     @Test
-    fun `extractLivenessScore returns live class probability from softmax output`() {
+    fun `extractLivenessScore crops 2_7x face box, encodes NCHW BGR 0-255 floats, and returns live class probability`() {
+        var capturedBuffer: ByteBuffer? = null
+        var capturedCrop: IntArray? = null
+
         val interpreter = FakeLivenessInterpreterApi(
             inputShape = intArrayOf(1, 3, 80, 80),
-            outputScores = floatArrayOf(0.82f, 0.12f, 0.06f) // spoof print/replay vs live class[1]
+            outputScores = floatArrayOf(0.82f, 0.12f, 0.06f),
+            onInspectInput = { buffer -> capturedBuffer = buffer }
         )
+        val scaledBitmap = mockBitmapWithPixels(80, 80, 0xFF102030.toInt()) // R=16, G=32, B=48
         val detector = SilentFaceAntiSpoofingDetector(
             interpreter = interpreter,
-            preprocessFace = { _, _, _, _, _ -> ByteBuffer.allocate(4) }
+            cropBitmap = { _, x, y, w, h ->
+                capturedCrop = intArrayOf(x, y, w, h)
+                Mockito.mock(Bitmap::class.java)
+            },
+            scaleBitmap = { _, _, _ -> scaledBitmap }
         )
 
-        val spoofScore = detector.extractLivenessScore(
-            frameBitmap = Mockito.mock(Bitmap::class.java),
-            faceBoundingBox = Mockito.mock(Rect::class.java)
-        )
+        val frameBitmap = mockBitmapFrame(width = 640, height = 640)
+        val faceBox = mockRect(left = 200, top = 200, width = 100, height = 100)
+
+        val spoofScore = detector.extractLivenessScore(frameBitmap, faceBox)
         assertNotNull(spoofScore)
         assertEquals(0.12f, spoofScore!!, 0.0001f)
 
+        // Expected 2.7x crop centered at (250, 250): size 270 -> [115..386]
+        assertNotNull(capturedCrop)
+        assertEquals(115, capturedCrop!![0])
+        assertEquals(115, capturedCrop!![1])
+        assertEquals(271, capturedCrop!![2])
+        assertEquals(271, capturedCrop!![3])
+
+        // Verify NCHW [1, 3, 80, 80] BGR unscaled [0, 255] layout
+        val buf = capturedBuffer!!
+        val planeSize = 80 * 80
+        assertEquals(4 * 3 * planeSize, buf.capacity())
+        assertEquals(48.0f, buf.getFloat(0), 0.0001f)
+        assertEquals(48.0f, buf.getFloat((planeSize - 1) * 4), 0.0001f)
+        assertEquals(32.0f, buf.getFloat(planeSize * 4), 0.0001f)
+        assertEquals(16.0f, buf.getFloat(planeSize * 8), 0.0001f)
+
         interpreter.outputScores = floatArrayOf(0.03f, 0.94f, 0.03f)
-        val liveScore = detector.extractLivenessScore(
-            frameBitmap = Mockito.mock(Bitmap::class.java),
-            faceBoundingBox = Mockito.mock(Rect::class.java)
-        )
+        val liveScore = detector.extractLivenessScore(frameBitmap, faceBox)
         assertNotNull(liveScore)
         assertEquals(0.94f, liveScore!!, 0.0001f)
     }
@@ -53,15 +75,16 @@ class SilentFaceAntiSpoofingDetectorTest {
         val interpreter = FakeLivenessInterpreterApi()
         val detector = SilentFaceAntiSpoofingDetector(
             interpreter = interpreter,
-            preprocessFace = { _, _, _, _, _ -> ByteBuffer.allocate(4) }
+            cropBitmap = { _, _, _, _, _ -> Mockito.mock(Bitmap::class.java) },
+            scaleBitmap = { _, w, h -> mockBitmapWithPixels(w, h, 0xFF000000.toInt()) }
         )
 
         detector.close()
         detector.close()
 
         val score = detector.extractLivenessScore(
-            frameBitmap = Mockito.mock(Bitmap::class.java),
-            faceBoundingBox = Mockito.mock(Rect::class.java)
+            frameBitmap = mockBitmapFrame(480, 640),
+            faceBoundingBox = mockRect(100, 100, 100, 100)
         )
 
         assertNull(score)
@@ -81,15 +104,16 @@ class SilentFaceAntiSpoofingDetectorTest {
         )
         val detector = SilentFaceAntiSpoofingDetector(
             interpreter = interpreter,
-            preprocessFace = { _, _, _, _, _ -> ByteBuffer.allocate(4) }
+            cropBitmap = { _, _, _, _, _ -> Mockito.mock(Bitmap::class.java) },
+            scaleBitmap = { _, w, h -> mockBitmapWithPixels(w, h, 0xFF000000.toInt()) }
         )
 
         val worker = Executors.newSingleThreadExecutor()
         try {
             val future = worker.submit<Float?> {
                 detector.extractLivenessScore(
-                    frameBitmap = Mockito.mock(Bitmap::class.java),
-                    faceBoundingBox = Mockito.mock(Rect::class.java)
+                    frameBitmap = mockBitmapFrame(480, 640),
+                    faceBoundingBox = mockRect(100, 100, 100, 100)
                 )
             }
 
@@ -115,11 +139,48 @@ class SilentFaceAntiSpoofingDetectorTest {
             worker.shutdownNow()
         }
     }
+
+    private fun mockBitmapFrame(width: Int, height: Int): Bitmap {
+        return Mockito.mock(Bitmap::class.java).also {
+            Mockito.`when`(it.width).thenReturn(width)
+            Mockito.`when`(it.height).thenReturn(height)
+        }
+    }
+
+    private fun mockBitmapWithPixels(width: Int, height: Int, argbColor: Int): Bitmap {
+        val bitmap = mockBitmapFrame(width, height)
+        Mockito.doAnswer { invocation ->
+            val pixels = invocation.getArgument<IntArray>(0)
+            pixels.fill(argbColor)
+            null
+        }.`when`(bitmap).getPixels(
+            Mockito.any(IntArray::class.java),
+            Mockito.anyInt(),
+            Mockito.anyInt(),
+            Mockito.anyInt(),
+            Mockito.anyInt(),
+            Mockito.anyInt(),
+            Mockito.anyInt()
+        )
+        return bitmap
+    }
+
+    private fun mockRect(left: Int, top: Int, width: Int, height: Int): Rect {
+        return Mockito.mock(Rect::class.java).also { rect ->
+            rect.left = left
+            rect.top = top
+            rect.right = left + width
+            rect.bottom = top + height
+            Mockito.`when`(rect.width()).thenReturn(width)
+            Mockito.`when`(rect.height()).thenReturn(height)
+        }
+    }
 }
 
 private class FakeLivenessInterpreterApi(
     private val inputShape: IntArray = intArrayOf(1, 3, 80, 80),
     var outputScores: FloatArray = floatArrayOf(0.05f, 0.90f, 0.05f),
+    private val onInspectInput: ((ByteBuffer) -> Unit)? = null,
     private val onRun: (() -> Unit)? = null
 ) : InterpreterApi {
     val closed = AtomicBoolean(false)
@@ -129,6 +190,7 @@ private class FakeLivenessInterpreterApi(
         if (closed.get()) {
             throw IllegalStateException("Internal error: The Interpreter has already been closed.")
         }
+        onInspectInput?.invoke((input as ByteBuffer).duplicate().order((input).order()))
         onRun?.invoke()
         if (closed.get()) {
             throw IllegalStateException("Internal error: The Interpreter has already been closed.")

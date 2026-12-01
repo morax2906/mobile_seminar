@@ -19,36 +19,33 @@ interface FaceLivenessDetector : Closeable {
  */
 class SilentFaceAntiSpoofingDetector internal constructor(
     interpreter: InterpreterApi,
-    private val preprocessFace: ((Bitmap, Rect, Int, Int, Boolean) -> ByteBuffer?)? = null
+    private val cropBitmap: (Bitmap, Int, Int, Int, Int) -> Bitmap = { src, x, y, w, h ->
+        Bitmap.createBitmap(src, x, y, w, h)
+    },
+    private val scaleBitmap: (Bitmap, Int, Int) -> Bitmap = { src, w, h ->
+        Bitmap.createScaledBitmap(src, w, h, true)
+    }
 ) : FaceLivenessDetector {
 
     constructor(
         context: Context,
         modelAssetName: String = DEFAULT_MODEL_ASSET
     ) : this(
-        interpreter = TfliteInterpreterRunner.openFromAssets(context, modelAssetName),
-        preprocessFace = null
+        interpreter = TfliteInterpreterRunner.openFromAssets(context, modelAssetName)
     )
 
     private val runner = TfliteInterpreterRunner(interpreter)
-    private val isNchw: Boolean
     private val inputWidth: Int
     private val inputHeight: Int
     private val outputClasses: Int
 
     init {
         try {
-            val inputShape = interpreter.getInputTensor(0).shape()
-            if (inputShape.size >= 4 && inputShape[1] == 3 && inputShape[3] != 3) {
-                isNchw = true
+            val inputShape = interpreter.getInputTensor(0).shape() // [1, 3, H, W] NCHW
+            if (inputShape.size >= 4 && inputShape[1] == 3) {
                 inputHeight = inputShape[2]
                 inputWidth = inputShape[3]
-            } else if (inputShape.size >= 4) {
-                isNchw = false
-                inputHeight = inputShape[1]
-                inputWidth = inputShape[2]
             } else {
-                isNchw = true
                 inputHeight = DEFAULT_INPUT_SIZE
                 inputWidth = DEFAULT_INPUT_SIZE
             }
@@ -64,17 +61,13 @@ class SilentFaceAntiSpoofingDetector internal constructor(
     override fun extractLivenessScore(frameBitmap: Bitmap, faceBoundingBox: Rect): Float? {
         if (runner.isClosed) return null
 
-        val inputBuffer = if (preprocessFace != null) {
-            preprocessFace.invoke(frameBitmap, faceBoundingBox, inputWidth, inputHeight, isNchw) ?: return null
-        } else {
-            val cropped = cropExpandedFace(frameBitmap, faceBoundingBox) ?: return null
-            val scaled = Bitmap.createScaledBitmap(cropped, inputWidth, inputHeight, true)
-            if (scaled !== cropped) {
-                cropped.recycle()
-            }
-            convertBitmapToBgrFloatBuffer(scaled).also {
-                scaled.recycle()
-            }
+        val cropped = cropExpandedFace(frameBitmap, faceBoundingBox) ?: return null
+        val scaled = scaleBitmap(cropped, inputWidth, inputHeight)
+        if (scaled !== cropped) {
+            cropped.recycle()
+        }
+        val inputBuffer = convertBitmapToBgrFloatBuffer(scaled).also {
+            scaled.recycle()
         }
 
         val output = Array(1) { FloatArray(outputClasses) }
@@ -134,9 +127,13 @@ class SilentFaceAntiSpoofingDetector internal constructor(
         val height = cropBottom - cropTop
         if (width <= 0 || height <= 0) return null
 
-        return Bitmap.createBitmap(bitmap, cropLeft, cropTop, width, height)
+        return cropBitmap(bitmap, cropLeft, cropTop, width, height)
     }
 
+    /**
+     * MiniFASNetV2 (Silent-Face-Anti-Spoofing) expects NCHW [1, 3, H, W] BGR floats
+     * in unscaled [0, 255] range matching upstream Minivision's ToTensor transform.
+     */
     private fun convertBitmapToBgrFloatBuffer(bitmap: Bitmap): ByteBuffer {
         val planeSize = inputWidth * inputHeight
         val buffer = ByteBuffer.allocateDirect(4 * 3 * planeSize)
@@ -145,21 +142,13 @@ class SilentFaceAntiSpoofingDetector internal constructor(
         val pixels = IntArray(planeSize)
         bitmap.getPixels(pixels, 0, inputWidth, 0, 0, inputWidth, inputHeight)
 
-        if (isNchw) {
-            val greenOffset = planeSize * 4
-            val redOffset = planeSize * 8
-            for (i in 0 until planeSize) {
-                val pixel = pixels[i]
-                buffer.putFloat(i * 4, (pixel and 0xFF) / 255.0f)
-                buffer.putFloat(greenOffset + i * 4, ((pixel shr 8) and 0xFF) / 255.0f)
-                buffer.putFloat(redOffset + i * 4, ((pixel shr 16) and 0xFF) / 255.0f)
-            }
-        } else {
-            for (pixel in pixels) {
-                buffer.putFloat((pixel and 0xFF) / 255.0f)
-                buffer.putFloat(((pixel shr 8) and 0xFF) / 255.0f)
-                buffer.putFloat(((pixel shr 16) and 0xFF) / 255.0f)
-            }
+        val greenOffset = planeSize * 4
+        val redOffset = planeSize * 8
+        for (i in 0 until planeSize) {
+            val pixel = pixels[i]
+            buffer.putFloat(i * 4, (pixel and 0xFF).toFloat())
+            buffer.putFloat(greenOffset + i * 4, ((pixel shr 8) and 0xFF).toFloat())
+            buffer.putFloat(redOffset + i * 4, ((pixel shr 16) and 0xFF).toFloat())
         }
         buffer.rewind()
         return buffer

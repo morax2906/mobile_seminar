@@ -96,48 +96,35 @@ class FaceEnrollmentEngineTest {
         }
         val engine = FaceAuthEngine(templateStore = store)
 
-        val spoofed = DetectedFaceSample(
+        fun sampleWithLiveness(embedding: FloatArray, livenessScore: Float?) = DetectedFaceSample(
             boundingBoxWidthRatio = 0.45f,
             leftEyeOpenProbability = 0.95f,
             rightEyeOpenProbability = 0.95f,
             headEulerAngleX = 0f,
             headEulerAngleY = 0f,
             headEulerAngleZ = 0f,
-            embedding = floatArrayOf(0f, 1f),
-            livenessScore = 0.25f
-        )
-        val unverified = DetectedFaceSample(
-            boundingBoxWidthRatio = 0.45f,
-            leftEyeOpenProbability = 0.95f,
-            rightEyeOpenProbability = 0.95f,
-            headEulerAngleX = 0f,
-            headEulerAngleY = 0f,
-            headEulerAngleZ = 0f,
-            embedding = floatArrayOf(0f, 1f),
-            livenessScore = null
+            embedding = embedding,
+            livenessScore = livenessScore
         )
 
-        val spoofResult = engine.processEnrollmentSample("sinhvien@seminar.vn", spoofed)
+        val spoofResult = engine.processEnrollmentSample(
+            "sinhvien@seminar.vn",
+            sampleWithLiveness(embedding = floatArrayOf(0f, 1f), livenessScore = 0.25f)
+        )
         assertTrue(spoofResult is FaceEnrollmentUpdate.QualityRejected && spoofResult.issue == FaceQualityIssue.SPOOF_DETECTED)
         assertEquals(0, (spoofResult as FaceEnrollmentUpdate.QualityRejected).collectedFrames)
 
-        val unverifiedResult = engine.processEnrollmentSample("sinhvien@seminar.vn", unverified)
+        val unverifiedResult = engine.processEnrollmentSample(
+            "sinhvien@seminar.vn",
+            sampleWithLiveness(embedding = floatArrayOf(0f, 1f), livenessScore = null)
+        )
         assertTrue(unverifiedResult is FaceEnrollmentUpdate.QualityRejected && unverifiedResult.issue == FaceQualityIssue.LIVENESS_UNVERIFIED)
         assertEquals(0, (unverifiedResult as FaceEnrollmentUpdate.QualityRejected).collectedFrames)
 
         repeat(5) {
             engine.processEnrollmentSample(
                 "sinhvien@seminar.vn",
-                DetectedFaceSample(
-                    boundingBoxWidthRatio = 0.45f,
-                    leftEyeOpenProbability = 0.95f,
-                    rightEyeOpenProbability = 0.95f,
-                    headEulerAngleX = 0f,
-                    headEulerAngleY = 0f,
-                    headEulerAngleZ = 0f,
-                    embedding = floatArrayOf(1f, 0f),
-                    livenessScore = 0.90f
-                )
+                sampleWithLiveness(embedding = floatArrayOf(1f, 0f), livenessScore = 0.90f)
             )
         }
 
